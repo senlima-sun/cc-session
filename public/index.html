@@ -82,6 +82,17 @@
     cursor: pointer; padding: 4px 16px 4px 32px; display: block;
   }
   .nav-toggle:hover { color: var(--ink); }
+  .acct-usage { padding: 0 16px 7px; display: none; }
+  .acct-usage.show { display: block; }
+  .acct-usage .plan { font-size: 10px; color: var(--ink-dim); letter-spacing: .12em; text-transform: uppercase; margin-bottom: 2px; }
+  .acct-usage .u-msg { font-size: 10px; color: var(--ink-faint); }
+  .usage-row { display: flex; align-items: center; gap: 7px; font-size: 10px; color: var(--ink-faint); margin-top: 3px; }
+  .usage-row .lbl { width: 18px; flex: none; }
+  .usage-row .pct { width: 30px; flex: none; text-align: right; font-variant-numeric: tabular-nums; }
+  .usage-bar { flex: 1; height: 5px; border-radius: 3px; background: var(--bg-raise); overflow: hidden; }
+  .usage-bar > i { display: block; height: 100%; border-radius: 3px; background: var(--c, var(--accent)); transition: width .3s; }
+  .usage-bar > i.warn { background: #d98b2b; }
+  .usage-bar > i.crit { background: #d9534f; }
 
   /* ---------- session list ---------- */
   .list-head {
@@ -299,6 +310,11 @@ function renderNav() {
     const main = a.projects.filter(p => !isWorktree(p))
     const wt = a.projects.filter(isWorktree)
     wrap.innerHTML = `<div class="acct-head"><span class="dot"></span>${esc(a.label)}<span class="n">${a.projects.length}</span></div>`
+    const ud = document.createElement('div')
+    ud.className = 'acct-usage' + (usageMap.has(a.id) ? ' show' : '')
+    ud.dataset.usage = a.id
+    ud.innerHTML = usageHTML(usageMap.get(a.id))
+    wrap.appendChild(ud)
     const addProj = p => {
       const b = document.createElement('button')
       b.className = 'proj' + (isWorktree(p) ? ' worktree' : '') + (p.dir === activeProjDir ? ' active' : '')
@@ -324,6 +340,49 @@ function renderNav() {
     }
     nav.appendChild(wrap)
   }
+}
+
+// ----------------------------------------------------- usage (5h / weekly)
+const usageMap = new Map() // accountId -> usage payload from /api/usage
+
+function fmtReset(iso) {
+  const d = new Date(iso), ms = d - Date.now()
+  if (isNaN(d)) return ''
+  if (ms <= 0) return 'now'
+  const h = Math.floor(ms / 3.6e6), m = Math.floor((ms % 3.6e6) / 6e4)
+  return h ? `resets in ${h}h ${m}m` : `resets in ${m}m`
+}
+
+function usageBar(label, pct, resetAt) {
+  if (pct == null) return ''
+  const cls = pct >= 90 ? 'crit' : pct >= 75 ? 'warn' : ''
+  const tip = resetAt ? ` title="${esc(fmtReset(resetAt))}"` : ''
+  return `<div class="usage-row"${tip}><span class="lbl">${label}</span><span class="usage-bar"><i class="${cls}" style="width:${pct}%"></i></span><span class="pct">${pct}%</span></div>`
+}
+
+function usageHTML(u) {
+  if (!u) return ''
+  if (!u.available) {
+    const msg = u.reason === 'no-credentials' ? 'not signed in'
+      : u.reason === 'api-user' ? 'API plan — no limits'
+      : 'usage unavailable'
+    return `<div class="u-msg">${msg}</div>`
+  }
+  return `<div class="plan">${esc(u.plan)}</div>`
+    + usageBar('5h', u.fiveHour, u.fiveHourResetAt)
+    + usageBar('wk', u.sevenDay, u.sevenDayResetAt)
+}
+
+async function loadUsage() {
+  let map
+  try { map = await api('/api/usage') } catch { return }
+  for (const [id, u] of Object.entries(map)) usageMap.set(id, u)
+  document.querySelectorAll('[data-usage]').forEach(el => {
+    const u = usageMap.get(el.dataset.usage)
+    if (!u) return
+    el.innerHTML = usageHTML(u)
+    el.classList.add('show')
+  })
 }
 
 // ---------------------------------------------------------------- list
@@ -426,6 +485,7 @@ window.addEventListener('keydown', e => { if (e.key === 'Escape') hideCtx() })
 window.addEventListener('scroll', hideCtx, true)
 
 function sessionMenu(s) {
+  const others = accounts.filter(x => x.id !== s.account)
   return [
     { label: 'open', fn: () => openSession(s.file) },
     '-',
@@ -433,9 +493,24 @@ function sessionMenu(s) {
     { label: 'copy session id', fn: () => { navigator.clipboard.writeText(s.id); toast('session id copied') } },
     { label: 'copy file path', fn: () => { navigator.clipboard.writeText(s.file); toast('file path copied') } },
     '-',
+    ...others.map(x => ({ label: `move to ${x.label}`, fn: () => doMoveSession(s, x) })),
+    ...(others.length ? ['-'] : []),
     { label: 'rename…', fn: () => doRename(s) },
     { label: 'delete → trash', danger: true, fn: () => doDelete(s) },
   ]
+}
+
+async function doMoveSession(s, target) {
+  if (!confirm(`Move this session to "${target.label}"?\n\n${s.title}\n\nIt goes to the same project under that account; resume will then use its CLAUDE_CONFIG_DIR.`)) return
+  try {
+    await api('/api/move-session', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ file: s.file, account: target.id }) })
+    toast(`moved to ${target.label}`)
+    if (activeFile === s.file) {
+      activeFile = null
+      $('#view').innerHTML = '<div id="placeholder"><div class="big" style="font-family:var(--serif);font-style:italic;font-size:30px">moved accounts.</div></div>'
+    }
+    refreshTick()
+  } catch (err) { toast('move failed: ' + err.message) }
 }
 
 async function doRename(s) {
@@ -735,9 +810,11 @@ async function refreshTick() {
   } catch { /* transient — retry next tick */ }
 }
 setInterval(refreshTick, REFRESH_MS)
+setInterval(loadUsage, 5 * 60000)
 
 // ---------------------------------------------------------------- boot
 loadAccounts().then(() => {
+  loadUsage()
   const h = decodeURIComponent(location.hash.slice(1))
   if (h.endsWith('.jsonl')) openSession(h)
 }).catch(e => { $('#nav').innerHTML = `<div class="empty">failed to load accounts: ${esc(e.message)}</div>` })

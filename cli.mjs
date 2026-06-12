@@ -7,7 +7,7 @@ import path from 'node:path'
 import {
   discoverAccounts, accountForPath, assertSessionPath,
   sessionMeta, listProjects, listSessions, parseSession, search, trashSession,
-  renameSession, writeSessionFile,
+  renameSession, writeSessionFile, moveSession,
 } from './server.mjs'
 
 const HELP = `cc-sessions CLI — browse and manipulate Claude Code sessions across all accounts
@@ -29,6 +29,8 @@ reading
 
 management
   rename <session> <new title>      set the session title (rewrites summary lines)
+  mv <session>... <account>         move one or more sessions to another account
+                                    (same project dir; created in the target if absent)
   empty [account] [--delete]        list empty sessions (no prompts, no replies);
                                     --delete moves them to ~/.Trash
 
@@ -253,6 +255,23 @@ switch (cmd) {
     const title = args.slice(1).join(' ')
     const backup = await renameSession(file, title)
     console.log(`renamed → "${title}"\nbackup: ${backup}`)
+    break
+  }
+
+  case 'mv':
+  case 'move': {
+    if (args.length < 2) die('usage: mv <session>... <account>')
+    const acctRef = args[args.length - 1]
+    const account = discoverAccounts().find(a => a.id === acctRef || a.label === acctRef)
+    if (!account) die(`no account "${acctRef}" — run: ccs accounts`)
+    const files = []
+    for (const ref of args.slice(0, -1)) files.push(await resolveSession(ref)) // dies on bad/ambiguous ref before moving anything
+    let moved = 0
+    for (const file of files) {
+      try { console.log(`moved ${path.basename(file, '.jsonl')} → ${await moveSession(file, account.id)}`); moved++ }
+      catch (e) { console.error(`skip ${path.basename(file, '.jsonl')}: ${e.message}`) }
+    }
+    console.log(`${moved}/${files.length} session(s) moved to "${account.label}"`)
     break
   }
 

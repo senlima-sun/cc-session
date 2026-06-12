@@ -5,12 +5,14 @@
 //   PORT=5000 node server.mjs
 
 import http from 'node:http'
+import https from 'node:https'
 import fs from 'node:fs'
 import { promises as fsp } from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
 import readline from 'node:readline'
 import { execFile } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 
 const HOME = os.homedir()
@@ -463,6 +465,25 @@ export async function moveProject(dir, targetAccountId) {
   return dest
 }
 
+// move a single session into the same-named project dir under another account (created if absent)
+export async function moveSession(file, targetAccountId) {
+  const resolved = assertSessionPath(file)
+  const source = accountForPath(resolved)
+  const target = discoverAccounts().find(a => a.id === targetAccountId)
+  if (!target) throw Object.assign(new Error(`no account "${targetAccountId}"`), { status: 400 })
+  if (target.id === source.id) throw Object.assign(new Error('already in that account'), { status: 400 })
+  const project = path.basename(path.dirname(resolved)) // same encoded-cwd project dir name
+  const destDir = path.join(target.dir, project)
+  await fsp.mkdir(destDir, { recursive: true })
+  const dest = path.join(destDir, path.basename(resolved))
+  try { await fsp.access(dest); throw Object.assign(new Error('a session with that id already exists in the target'), { status: 409 }) }
+  catch (e) { if (e.status) throw e }
+  await fsp.rename(resolved, dest)
+  metaCache.delete(resolved)
+  statsCache.delete(resolved)
+  return dest
+}
+
 export async function backupToTrash(file) {
   const trash = path.join(HOME, '.Trash')
   await fsp.mkdir(trash, { recursive: true })
@@ -511,6 +532,109 @@ export async function trashSession(file) {
   return dest
 }
 
+// ----------------------------------------------- usage limits (5h / weekly)
+// Mirrors how Claude Code surfaces plan usage: resolve the account's OAuth token
+// (macOS Keychain first, falling back to the legacy .credentials.json file) and
+// GET /api/oauth/usage. Outbound call goes to api.anthropic.com with the user's own
+// token — same request Claude Code makes for /usage. Cached 5 min per account.
+
+const KEYCHAIN_SERVICE = 'Claude Code-credentials'
+const USAGE_TTL = 5 * 60_000
+const usageCache = new Map() // accountId -> { at, data }
+
+function keychainService(configDir) {
+  const resolved = path.resolve(configDir)
+  if (resolved === path.resolve(path.join(HOME, '.claude'))) return KEYCHAIN_SERVICE
+  return `${KEYCHAIN_SERVICE}-${createHash('sha256').update(resolved).digest('hex').slice(0, 8)}`
+}
+
+function readKeychain(configDir) {
+  return new Promise(resolve => {
+    if (process.platform !== 'darwin') return resolve(null)
+    execFile('/usr/bin/security', ['find-generic-password', '-s', keychainService(configDir), '-w'],
+      { timeout: 4000 }, (err, stdout) => {
+        if (err || !stdout) return resolve(null)
+        try { resolve(JSON.parse(stdout.trim())) } catch { resolve(null) }
+      })
+  })
+}
+
+function readCredFile(configDir) {
+  try { return JSON.parse(fs.readFileSync(path.join(configDir, '.credentials.json'), 'utf8')) } catch { return null }
+}
+
+// keychain token is authoritative; subscriptionType may be supplemented from the file
+async function accountCreds(configDir) {
+  const now = Date.now()
+  const kc = await readKeychain(configDir), file = readCredFile(configDir)
+  const live = data => {
+    const o = data?.claudeAiOauth
+    if (!o?.accessToken) return null
+    if (o.expiresAt != null && o.expiresAt <= now) return null
+    return o
+  }
+  const primary = live(kc) || live(file)
+  if (!primary) return null
+  const subscriptionType = primary.subscriptionType || file?.claudeAiOauth?.subscriptionType || ''
+  return { accessToken: primary.accessToken, subscriptionType }
+}
+
+function planName(sub) {
+  const s = (sub || '').toLowerCase()
+  if (s.includes('max')) return 'Max'
+  if (s.includes('pro')) return 'Pro'
+  if (s.includes('team')) return 'Team'
+  if (!sub || s.includes('api')) return null
+  return sub[0].toUpperCase() + sub.slice(1)
+}
+
+function fetchUsageApi(accessToken) {
+  return new Promise(resolve => {
+    const req = https.request({
+      hostname: 'api.anthropic.com', path: '/api/oauth/usage', method: 'GET',
+      headers: { Authorization: `Bearer ${accessToken}`, 'anthropic-beta': 'oauth-2025-04-20', 'User-Agent': 'cc-sessions' },
+      timeout: 15000,
+    }, res => {
+      let body = ''
+      res.on('data', c => body += c)
+      res.on('end', () => {
+        if (res.statusCode !== 200) return resolve({ error: `http-${res.statusCode}` })
+        try { resolve({ data: JSON.parse(body) }) } catch { resolve({ error: 'parse' }) }
+      })
+    })
+    req.on('error', () => resolve({ error: 'network' }))
+    req.on('timeout', () => { req.destroy(); resolve({ error: 'timeout' }) })
+    req.end()
+  })
+}
+
+const clampPct = v => (v == null || !Number.isFinite(v)) ? null : Math.round(Math.max(0, Math.min(100, v)))
+
+export async function accountUsage(account) {
+  const cached = usageCache.get(account.id)
+  if (cached && Date.now() - cached.at < USAGE_TTL) return cached.data
+  const creds = await accountCreds(path.join(HOME, account.id))
+  let data
+  if (!creds) data = { available: false, reason: 'no-credentials' }
+  else {
+    const plan = planName(creds.subscriptionType)
+    if (!plan) data = { available: false, reason: 'api-user' }
+    else {
+      const r = await fetchUsageApi(creds.accessToken)
+      if (r.error) data = { available: false, reason: r.error, plan }
+      else data = {
+        available: true, plan,
+        fiveHour: clampPct(r.data.five_hour?.utilization),
+        sevenDay: clampPct(r.data.seven_day?.utilization),
+        fiveHourResetAt: r.data.five_hour?.resets_at || null,
+        sevenDayResetAt: r.data.seven_day?.resets_at || null,
+      }
+    }
+  }
+  usageCache.set(account.id, { at: Date.now(), data })
+  return data
+}
+
 // ------------------------------------------------------------------ server
 
 function sendJSON(res, status, data) {
@@ -527,6 +651,13 @@ export const server = http.createServer(async (req, res) => {
       return sendJSON(res, 200, await Promise.all(accounts.map(async a => ({
         ...a, projects: await listProjects(a),
       }))))
+    }
+    if (url.pathname === '/api/usage') {
+      const id = url.searchParams.get('account')
+      const accounts = discoverAccounts().filter(a => !id || a.id === id)
+      const out = {}
+      await Promise.all(accounts.map(async a => { out[a.id] = await accountUsage(a) }))
+      return sendJSON(res, 200, out)
     }
     if (url.pathname === '/api/sessions') {
       const dir = path.resolve(url.searchParams.get('dir') || '')
@@ -567,6 +698,13 @@ export const server = http.createServer(async (req, res) => {
       for await (const chunk of req) body += chunk
       const { dir, account } = JSON.parse(body || '{}')
       const dest = await moveProject(dir, account)
+      return sendJSON(res, 200, { ok: true, movedTo: dest })
+    }
+    if (url.pathname === '/api/move-session' && req.method === 'POST') {
+      let body = ''
+      for await (const chunk of req) body += chunk
+      const { file, account } = JSON.parse(body || '{}')
+      const dest = await moveSession(file, account)
       return sendJSON(res, 200, { ok: true, movedTo: dest })
     }
     if (url.pathname === '/api/rename' && req.method === 'POST') {
